@@ -44,11 +44,14 @@ RUN cmake -B cmake-build \
     cmake --build cmake-build --target run_tests && \
     ctest --test-dir cmake-build --output-on-failure
 
-# Runtime stage — minimal image, no build tools
-FROM amd64/debian:bookworm-slim
+# Runtime stage — minimal image, no build tools.
+# trixie-slim (Debian 13): the binary only needs libc/libstdc++ (OpenSSL and
+# libwebsockets are linked statically via Conan), and a binary built on
+# bookworm runs on trixie's newer glibc. No curl: it was only used for the
+# healthcheck and pulled in most of the image's CVEs (krb5, ldap, ssh2, ...).
+FROM amd64/debian:trixie-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        curl && \
+RUN apt-get update && apt-get upgrade -y && \
     rm -rf /var/lib/apt/lists/* && \
     useradd -r -s /bin/false appuser
 
@@ -68,8 +71,8 @@ ENV RULES_CONFIG=/app/config/rules.yaml \
     SSL_KEY=/app/ssl/private.key \
     SSL_CA=/app/ssl/ca-chain.pem
 
+# TCP check with bash only (no curl in the image): the listener accepts connections.
 HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
-    CMD curl -sf -k --cert "$SSL_CERT" --key "$SSL_KEY" \
-        https://127.0.0.1:${PORT}/health || exit 1
+    CMD bash -c 'exec 3<>/dev/tcp/127.0.0.1/${PORT}' || exit 1
 
 CMD ["emqx-auth-agent"]
