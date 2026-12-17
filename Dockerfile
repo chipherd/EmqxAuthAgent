@@ -51,7 +51,14 @@ RUN cmake -B cmake-build \
 # healthcheck and pulled in most of the image's CVEs (krb5, ldap, ssh2, ...).
 FROM amd64/debian:trixie-slim
 
-RUN apt-get update && apt-get upgrade -y && \
+# The security suite's InRelease changes whenever Debian publishes a security
+# update. ADD re-fetches it on every build and invalidates the cache only when it
+# changed, so the apt-get upgrade below is rerun exactly then instead of being
+# reused from the GitHub Actions layer cache (type=gha, mode=max). The Conan
+# builder stage is not affected.
+ADD https://deb.debian.org/debian-security/dists/trixie-security/InRelease /tmp/trixie-security.InRelease
+RUN rm /tmp/trixie-security.InRelease && \
+    apt-get update && apt-get upgrade -y && \
     rm -rf /var/lib/apt/lists/* && \
     useradd -r -s /bin/false appuser
 
