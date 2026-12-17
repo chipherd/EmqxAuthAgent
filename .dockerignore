@@ -1,0 +1,7 @@
+# Keep TLS material, build output and VCS data out of the build context.
+ssl/
+*.key
+*.pem
+.git
+cmake-build/
+build/
