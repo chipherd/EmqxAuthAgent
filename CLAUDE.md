@@ -29,6 +29,10 @@ cmake --build cmake-build --target emqx-auth-agent
 cmake --build cmake-build --target run_tests
 ctest --test-dir cmake-build --output-on-failure
 
+# HTTP tests: the real binary over mTLS (needs python3 and openssl)
+cmake --build cmake-build --target emqx-auth-agent
+AGENT_BINARY=cmake-build/emqx-auth-agent python3 -m unittest discover -s tests/http
+
 # Run a single test binary directly (GTest filter)
 ./cmake-build/tests/run_tests --gtest_filter='RulesEngineTest.CnMatchAllow'
 ```

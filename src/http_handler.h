@@ -3,12 +3,16 @@
 #include <libwebsockets.h>
 #include <string>
 
-// Per-connection state stored by libwebsockets in the session data area.
+// State of one request while its body arrives.
+struct Request {
+    std::string body;
+    bool        is_reload{false}; // true for POST /admin/reload
+};
+
+// Per-session area of libwebsockets. It is zeroed and freed as raw memory,
+// without constructor or destructor, hence the plain pointer.
 struct SessionData {
-    std::string body;          // accumulates request body chunks
-    std::string response;      // serialized JSON response
-    bool        complete{false}; // true once body is fully received
-    bool        is_reload{false};// true for POST /admin/reload
+    Request* request;
 };
 
 // lws protocol definition — register this in the lws_protocols array in main.
