@@ -54,11 +54,14 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_TOOLCHAIN_FILE=build/conan_toolchain.cmake
 
-      - name: Build tests
-        run: cmake --build build --target run_tests -j$(nproc)
+      - name: Build
+        run: cmake --build build --target run_tests emqx-auth-agent -j$(nproc)
 
       - name: Run tests
         run: ctest --test-dir build --output-on-failure
+
+      - name: Run HTTP tests against the binary
+        run: AGENT_BINARY=build/emqx-auth-agent python3 -m unittest discover -s tests/http -v
 
   # ── Job 2: Build Docker Image & Push to GHCR ────────────────────────────
   # Builds the multi-stage Dockerfile and pushes the result to the GitHub

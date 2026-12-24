@@ -3,6 +3,9 @@
 #include <cstring>
 #include <iostream>
 #include <cstdlib>
+#include <memory>
+#include <utility>
+#include <vector>
 
 using json = nlohmann::json;
 
@@ -65,11 +68,103 @@ static bool valid_action(const std::string& a) {
     return a == "publish" || a == "subscribe";
 }
 
+static int answer(lws* wsi, const Request& request) {
+    if (request.is_reload) {
+        // Validate bearer token
+        const char* admin_token = std::getenv("ADMIN_TOKEN");
+        char auth_buf[256] = {};
+        lws_hdr_copy(wsi, auth_buf, sizeof(auth_buf),
+                     WSI_TOKEN_HTTP_AUTHORIZATION);
+        std::string auth_header(auth_buf);
+        std::string expected = "Bearer ";
+        expected += (admin_token ? admin_token : "");
+
+        if (!admin_token || auth_header != expected) {
+            return send_response(wsi, HTTP_STATUS_FORBIDDEN,
+                                 R"({"error":"forbidden"})");
+        }
+        auto* engine = get_engine(wsi);
+        if (engine) {
+            try {
+                engine->reload();
+                json resp = {{"status", "reloaded"},
+                             {"rules_count", engine->rules_count()}};
+                return send_response(wsi, HTTP_STATUS_OK, resp.dump());
+            } catch (const std::exception& e) {
+                json err = {{"error", std::string("reload failed: ") + e.what()}};
+                return send_response(wsi, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                                    err.dump());
+            }
+        }
+        return send_response(wsi, HTTP_STATUS_INTERNAL_SERVER_ERROR,
+                             R"({"error":"engine unavailable"})");
+    }
+
+    // Normal authorization request
+    auto* engine = get_engine(wsi);
+    if (!engine)
+        return send_response(wsi, HTTP_STATUS_OK, make_deny());
+
+    try {
+        auto j   = json::parse(request.body);
+        auto req = parse_request(j);
+
+        if (g_debug) {
+            std::cout << "[DEBUG] request"
+                      << " action="       << req.action
+                      << " topic="        << req.topic
+                      << " client="       << req.clientid
+                      << " peerhost="     << req.peerhost
+                      << " cert_subject=" << req.cert_subject
+                      << " cert_cn="      << req.cert_cn
+                      << "\n[DEBUG] payload " << request.body << std::endl;
+        }
+
+        if (!valid_action(req.action) || req.topic.empty()) {
+            if (g_debug)
+                std::cout << "[DEBUG] reject — invalid action or empty topic" << std::endl;
+            return send_response(wsi, HTTP_STATUS_OK, make_deny());
+        }
+
+        AuthzResponse resp = engine->authorize(req);
+        return send_response(wsi, HTTP_STATUS_OK, make_response(resp));
+
+    } catch (const std::exception& e) {
+        if (g_debug)
+            std::cout << "[DEBUG] parse error: " << e.what()
+                      << " payload=" << request.body << std::endl;
+        // Malformed JSON or missing fields → deny (EMQX must always get 200)
+        return send_response(wsi, HTTP_STATUS_OK, make_deny());
+    }
+}
+
+// Answers the request of this session and lets go of it. Afterwards
+// libwebsockets may already have reused the session area.
+static int finish(lws* wsi, SessionData* sd) {
+    const std::unique_ptr<Request> request(std::exchange(sd->request, nullptr));
+    return request ? answer(wsi, *request) : 0;
+}
+
+// True for a POST without a body. libwebsockets does not wait for one when the
+// length is 0 and must be answered at once; without a length it would wait
+// until the timeout.
+static bool has_no_body(lws* wsi) {
+    char length[24] = {};
+    if (lws_hdr_total_length(wsi, WSI_TOKEN_HTTP_CONTENT_LENGTH) <= 0) return true;
+    if (lws_hdr_copy(wsi, length, sizeof(length), WSI_TOKEN_HTTP_CONTENT_LENGTH) <= 0) return false;
+    return std::strtoull(length, nullptr, 10) == 0;
+}
+
 int http_callback(lws* wsi, lws_callback_reasons reason,
                   void* user, void* in, size_t len) {
     auto* sd = static_cast<SessionData*>(user);
 
     switch (reason) {
+
+    // Called for every client certificate, also for one that OpenSSL could not
+    // verify; `len` is OpenSSL's verdict. Without this case all are accepted.
+    case LWS_CALLBACK_OPENSSL_PERFORM_CLIENT_CERT_VERIFICATION:
+        return len ? 0 : 1;
 
     case LWS_CALLBACK_HTTP: {
         // 'in' points to the URI path, len is its length.
@@ -84,105 +179,35 @@ int http_callback(lws* wsi, lws_callback_reasons reason,
         if (g_debug)
             std::cout << "[DEBUG] " << (is_post ? "POST" : "GET") << " " << uri << std::endl;
 
-        if (uri == "/mqtt/authz" && is_post) {
-            return 0;
+        const bool is_reload = uri == "/admin/reload";
+        if (is_post && (is_reload || uri == "/mqtt/authz")) {
+            delete std::exchange(sd->request, new Request{"", is_reload});
+            return has_no_body(wsi) ? finish(wsi, sd) : 0;
         }
         if (uri == "/health" && !is_post) {
             return send_response(wsi, HTTP_STATUS_NO_CONTENT, "");
-        }
-        if (uri == "/admin/reload" && is_post) {
-            sd->is_reload = true;
-            return 0;
         }
 
         return send_response(wsi, HTTP_STATUS_NOT_FOUND, R"({"error":"not found"})");
     }
 
     case LWS_CALLBACK_HTTP_BODY: {
-        if (!sd) return 0;
-        if (sd->body.size() + len > MAX_BODY) {
+        if (!sd || !sd->request) return 0;
+        if (sd->request->body.size() + len > MAX_BODY) {
             send_response(wsi, 413,
                           R"({"error":"body too large"})");
             return -1;
         }
-        sd->body.append(static_cast<const char*>(in), len);
+        sd->request->body.append(static_cast<const char*>(in), len);
         return 0;
     }
 
-    case LWS_CALLBACK_HTTP_BODY_COMPLETION: {
-        if (!sd) return 0;
-
-        if (sd->is_reload) {
-            // Validate bearer token
-            const char* admin_token = std::getenv("ADMIN_TOKEN");
-            char auth_buf[256] = {};
-            lws_hdr_copy(wsi, auth_buf, sizeof(auth_buf),
-                         WSI_TOKEN_HTTP_AUTHORIZATION);
-            std::string auth_header(auth_buf);
-            std::string expected = "Bearer ";
-            expected += (admin_token ? admin_token : "");
-
-            if (!admin_token || auth_header != expected) {
-                return send_response(wsi, HTTP_STATUS_FORBIDDEN,
-                                     R"({"error":"forbidden"})");
-            }
-            auto* engine = get_engine(wsi);
-            if (engine) {
-                try {
-                    engine->reload();
-                    json resp = {{"status", "reloaded"},
-                                 {"rules_count", engine->rules_count()}};
-                    return send_response(wsi, HTTP_STATUS_OK, resp.dump());
-                } catch (const std::exception& e) {
-                    json err = {{"error", std::string("reload failed: ") + e.what()}};
-                    return send_response(wsi, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                                        err.dump());
-                }
-            }
-            return send_response(wsi, HTTP_STATUS_INTERNAL_SERVER_ERROR,
-                                 R"({"error":"engine unavailable"})");
-        }
-
-        // Normal authorization request
-        auto* engine = get_engine(wsi);
-        if (!engine)
-            return send_response(wsi, HTTP_STATUS_OK, make_deny());
-
-        try {
-            auto j   = json::parse(sd->body);
-            auto req = parse_request(j);
-
-            if (g_debug) {
-                std::cout << "[DEBUG] request"
-                          << " action="       << req.action
-                          << " topic="        << req.topic
-                          << " client="       << req.clientid
-                          << " peerhost="     << req.peerhost
-                          << " cert_subject=" << req.cert_subject
-                          << " cert_cn="      << req.cert_cn
-                          << "\n[DEBUG] payload " << sd->body << std::endl;
-            }
-
-            if (!valid_action(req.action) || req.topic.empty()) {
-                if (g_debug)
-                    std::cout << "[DEBUG] reject — invalid action or empty topic" << std::endl;
-                return send_response(wsi, HTTP_STATUS_OK, make_deny());
-            }
-
-            AuthzResponse resp = engine->authorize(req);
-            return send_response(wsi, HTTP_STATUS_OK, make_response(resp));
-
-        } catch (const std::exception& e) {
-            if (g_debug)
-                std::cout << "[DEBUG] parse error: " << e.what()
-                          << " payload=" << sd->body << std::endl;
-            // Malformed JSON or missing fields → deny (EMQX must always get 200)
-            return send_response(wsi, HTTP_STATUS_OK, make_deny());
-        }
-    }
+    case LWS_CALLBACK_HTTP_BODY_COMPLETION:
+        return sd ? finish(wsi, sd) : 0;
 
     case LWS_CALLBACK_HTTP_DROP_PROTOCOL:
     case LWS_CALLBACK_CLOSED_HTTP:
+        if (sd) delete std::exchange(sd->request, nullptr);
         break;
 
     default:
